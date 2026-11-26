@@ -11,6 +11,7 @@ import { effectiveWeekType } from '../lib/periods'
 import { loadPlanningData } from '../lib/planningData'
 import { regenerateNormalSchedule } from '../lib/scheduleGen'
 import { useRefetchOnFocus } from '../lib/useRefetchOnFocus'
+import { practitionerInitials, type Practitioner, type PractitionerPresenceRow } from '../lib/practitioners'
 
 // ─── helpers ISO week ───
 function getISOWeek(date: Date): number {
@@ -79,18 +80,22 @@ export default function PlanningPage() {
   const [bilanLoading, setBilanLoading] = useState(false)
   const [leavePartialForm, setLeavePartialForm] = useState<{ empId: string; day: number; startMin: number; endMin: number; x: number; y: number } | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
+  const [practitioners, setPractitioners] = useState<Practitioner[]>([])
+  const [prPresence, setPrPresence] = useState<PractitionerPresenceRow[]>([])
+  const [prContextMenu, setPrContextMenu] = useState<{ x: number; y: number; prId: string; day: number; present: boolean } | null>(null)
 
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // Load employees + targets once
   const init = useCallback(async () => {
     const year = new Date().getFullYear()
-    const [{ data: emps }, { data: tgts }, { data: hols }, planningData, { data: co }] = await Promise.all([
+    const [{ data: emps }, { data: tgts }, { data: hols }, planningData, { data: co }, { data: prs }] = await Promise.all([
       supabase.from('employees').select('id,first_name,last_name,contract_minutes_per_week,color_index').eq('company_id', companyId).eq('active', true).order('sort_order'),
       supabase.from('week_targets').select('employee_id,sem_a_minutes,sem_b_minutes').eq('company_id', companyId).eq('year', year),
       supabase.from('public_holidays').select('date,name').eq('company_id', companyId).eq('year', year),
       loadPlanningData(companyId),
       supabase.from('companies').select('reference_week_date').eq('id', companyId).single(),
+      supabase.from('practitioners').select('*').eq('company_id', companyId).eq('active', true).order('sort_order'),
     ])
     const refStr = (co)?.reference_week_date as string | null
     setRefMonday(refStr ? new Date(refStr + 'T00:00:00') : defaultRefMonday(year))
@@ -98,6 +103,7 @@ export default function PlanningPage() {
     if (hols) setHolidays(hols)
     setPeriodSlots(planningData.periodSlots)
     if (emps) setEmployees(emps)
+    if (prs) setPractitioners(prs)
   }, [companyId])
 
   useEffect(() => {
@@ -131,15 +137,32 @@ export default function PlanningPage() {
     setLoaded(true)
   }, [companyId, weekStart])
 
+  // Presence des praticiens sur la semaine affichee, lundi a vendredi
+  // (comme le reste de l'agenda).
+  const loadPrPresence = useCallback(async () => {
+    const from = toDateStr(weekStart)
+    const to = toDateStr(addDays(weekStart, 4))
+    const { data } = await supabase.from('practitioner_presence')
+      .select('id,practitioner_id,date,present')
+      .eq('company_id', companyId)
+      .gte('date', from).lte('date', to)
+    setPrPresence((data as PractitionerPresenceRow[]) ?? [])
+  }, [companyId, weekStart])
+
   // Ne recharge pas s'il reste une sauvegarde en attente (debounce de
   // scheduleSave) pour ne pas ecraser une modification pas encore envoyee.
-  useRefetchOnFocus(() => { if (!saving) { init(); loadWeek() } })
+  useRefetchOnFocus(() => { if (!saving) { init(); loadWeek(); loadPrPresence() } })
 
   // Load week slots when weekStart changes
   useEffect(() => {
     if (!companyId || employees.length === 0) return
     loadWeek()
   }, [companyId, weekStart, employees.length, loadWeek])
+
+  useEffect(() => {
+    if (!companyId) return
+    loadPrPresence()
+  }, [companyId, weekStart, loadPrPresence])
 
   // Congés horaires partiels
   const leavePartialSlots: LeavePartialSlot[] = dbSlots
@@ -375,6 +398,45 @@ export default function PlanningPage() {
     loadWeek()
   }
 
+  // 'unset' : jamais renseigne (contour simple). 'absent' : explicitement
+  // marque absent (clic gauche depuis rempli, ou menu "ne travaille pas") -
+  // contour barre d'une croix pour le distinguer de "jamais renseigne".
+  function prState(prId: string, day: number): 'present' | 'absent' | 'unset' {
+    const ds = toDateStr(addDays(weekStart, day - 1))
+    const row = prPresence.find(p => p.practitioner_id === prId && p.date === ds)
+    if (!row) return 'unset'
+    return row.present ? 'present' : 'absent'
+  }
+
+  // Bascule la presence d'un praticien pour un seul jour (clic gauche sur le
+  // carre, ou menu contextuel "ce jour-la"). Upsert plutot que insert/delete
+  // pour garder une trace explicite de l'etat (necessaire pour que
+  // "Completer les jours manquants" en Administration ne l'ecrase pas).
+  async function setPrDay(prId: string, day: number, present: boolean) {
+    const ds = toDateStr(addDays(weekStart, day - 1))
+    await supabase.from('practitioner_presence')
+      .upsert({ company_id: companyId, practitioner_id: prId, date: ds, present }, { onConflict: 'practitioner_id,date' })
+    setPrContextMenu(null)
+    loadPrPresence()
+  }
+
+  // Meme chose pour toute la semaine affichee, mais seulement les jours
+  // habituels du praticien (modele defini en Administration) - "travaille
+  // cette semaine" ne doit pas selectionner un jour ou il ne travaille
+  // normalement jamais, et "ne travaille pas cette semaine" n'a de sens que
+  // sur ses jours habituels (retour utilisateur du 26/11).
+  async function setPrWeek(prId: string, present: boolean) {
+    const pr = practitioners.find(p => p.id === prId)
+    const days = [1, 2, 3, 4, 5].filter(day => pr?.weekly_days.includes(day))
+    if (days.length === 0) { setPrContextMenu(null); return }
+    const rows = days.map(day => ({
+      company_id: companyId, practitioner_id: prId, date: toDateStr(addDays(weekStart, day - 1)), present,
+    }))
+    await supabase.from('practitioner_presence').upsert(rows, { onConflict: 'practitioner_id,date' })
+    setPrContextMenu(null)
+    loadPrPresence()
+  }
+
   // Deviation from semaine type target
   const isoWeek = getISOWeek(weekStart)
   const weekType: 'A' | 'B' = getWeekType(weekStart, refMonday)
@@ -484,7 +546,7 @@ export default function PlanningPage() {
   if (!loaded) return <div className="flex items-center justify-center h-full"><div className="w-6 h-6 border-2 border-indigo-200 border-t-indigo-500 rounded-full animate-spin" /></div>
 
   return (
-    <div className="min-h-full bg-slate-50" onClick={() => { setContextMenu(null); setCalOpen(false); setLeavePartialForm(null) }}>
+    <div className="min-h-full bg-slate-50" onClick={() => { setContextMenu(null); setCalOpen(false); setLeavePartialForm(null); setPrContextMenu(null) }}>
 
       {/* Header */}
       <div className="bg-white border-b border-slate-200 px-8 py-4 sticky top-0 z-30">
@@ -714,6 +776,41 @@ export default function PlanningPage() {
 
         {/* Main planner */}
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+          {/* Praticiens : bande de carres de presence, toujours visible,
+              alignee par colonne au-dessus de chaque jour. Taille fixe =
+              1/5 de la largeur du jour (5 carres = largeur d'un jour),
+              centree s'il y a moins de 5 praticiens, 2e rangee au-dela de 5.
+              Pas de samedi ici : l'agenda n'affiche que lundi-vendredi. */}
+          {practitioners.length > 0 && (
+            <div className="flex w-full bg-white border-b border-slate-100">
+              <div style={{ width: 40, flexShrink: 0 }} />
+              {[1, 2, 3, 4, 5].map(day => (
+                <div key={day} className="flex-1 border-l border-slate-100 flex flex-wrap items-center justify-center gap-1.5 py-2.5">
+                  {practitioners.map(pr => {
+                    const state = prState(pr.id, day)
+                    const present = state === 'present'
+                    return (
+                      <button key={pr.id}
+                        onClick={e => { e.preventDefault(); e.stopPropagation(); setPrDay(pr.id, day, !present) }}
+                        onContextMenu={e => { e.preventDefault(); e.stopPropagation(); setPrContextMenu({ x: e.clientX, y: e.clientY, prId: pr.id, day, present }) }}
+                        title={`${pr.name || 'Praticien'} — ${DAYS_FR[day]} : clic pour basculer, clic droit pour plus d'options`}
+                        className="relative w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-bold transition-transform hover:scale-110"
+                        style={{ background: present ? pr.color : 'transparent', border: `2px solid ${pr.color}`, color: present ? '#fff' : 'transparent' }}
+                      >
+                        {present && practitionerInitials(pr)}
+                        {state === 'absent' && (
+                          <svg viewBox="0 0 24 24" className="absolute inset-0.5" style={{ color: pr.color }}>
+                            <line x1="4" y1="4" x2="20" y2="20" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                            <line x1="20" y1="4" x2="4" y2="20" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                          </svg>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="px-6 py-3 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between">
             <p className="text-xs text-slate-400">Cliquez sur <span className="font-mono text-slate-500">⋯</span> au-dessus d'une colonne pour poser <b>ou retirer</b> un congé</p>
             <p className="text-xs text-slate-400 italic">Cliquer pour ajouter · Glisser · Étirer les bords</p>
@@ -920,6 +1017,46 @@ export default function PlanningPage() {
                 </button>
               </>
             )}
+          </div>
+        )
+      })()}
+
+      {prContextMenu && (() => {
+        const pr = practitioners.find(p => p.id === prContextMenu.prId)
+        return (
+          <div className="fixed z-50 bg-white border border-slate-200 rounded-xl shadow-xl py-1 min-w-[200px]"
+            style={{ left: prContextMenu.x, top: prContextMenu.y }}
+            onClick={e => e.stopPropagation()}>
+            <div className="px-4 py-2 text-xs font-bold text-slate-400 border-b border-slate-100">
+              {pr?.name || 'Praticien'} — {DAYS_FR[prContextMenu.day]}
+            </div>
+            {prContextMenu.present ? (
+              <>
+                <button onClick={() => setPrDay(prContextMenu.prId, prContextMenu.day, false)}
+                  className="w-full text-left px-4 py-2 text-xs text-red-400 hover:bg-red-50 hover:text-red-600">
+                  Ne travaille pas ce jour-là
+                </button>
+                <button onClick={() => setPrWeek(prContextMenu.prId, false)}
+                  className="w-full text-left px-4 py-2 text-xs text-red-400 hover:bg-red-50 hover:text-red-600 border-t border-slate-100">
+                  Ne travaille pas cette semaine
+                </button>
+              </>
+            ) : (
+              <>
+                <button onClick={() => setPrDay(prContextMenu.prId, prContextMenu.day, true)}
+                  className="w-full text-left px-4 py-2 text-xs text-emerald-600 hover:bg-emerald-50">
+                  Travaille ce jour-là
+                </button>
+                <button onClick={() => setPrWeek(prContextMenu.prId, true)}
+                  className="w-full text-left px-4 py-2 text-xs text-emerald-600 hover:bg-emerald-50 border-t border-slate-100">
+                  Travaille cette semaine
+                </button>
+              </>
+            )}
+            <button onClick={() => setPrContextMenu(null)}
+              className="w-full text-left px-4 py-2 text-xs text-slate-400 hover:bg-slate-50 border-t border-slate-100">
+              Fermer
+            </button>
           </div>
         )
       })()}

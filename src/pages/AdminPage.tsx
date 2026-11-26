@@ -3,7 +3,8 @@ import { supabase } from '../lib/supabase'
 import { useAuthStore } from '../stores/authStore'
 import { fmtMinutes } from '../types'
 import { EMP_COLORS } from '../components/WeekPlanner'
-import { countYearWeeks, defaultRefMonday, toDateStr } from '../lib/weekUtils'
+import { countYearWeeks, defaultRefMonday, getMondayOf, toDateStr } from '../lib/weekUtils'
+import { PRACTITIONER_DAYS, PRACTITIONER_COLORS, practitionerInitials, type Practitioner } from '../lib/practitioners'
 
 const FRENCH_HOLIDAYS_2026 = [
   { date: '2026-01-01', name: 'Jour de l\'An' },
@@ -107,16 +108,21 @@ export default function AdminPage() {
   const [refDateStr, setRefDateStr] = useState('')
   const [teamValidatedAt, setTeamValidatedAt] = useState<string | null>(null)
   const [exitModal, setExitModal] = useState<{ id: string; name: string; date: string } | null>(null)
+  const [practitioners, setPractitioners] = useState<Practitioner[]>([])
+  const [confirmDeletePr, setConfirmDeletePr] = useState<string | null>(null)
+  const [regenerating, setRegenerating] = useState<'all' | 'missing' | null>(null)
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  const ptimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
 
   useEffect(() => {
     if (!companyId) return
     async function load() {
-      const [{ data: co }, { data: emps }, { data: former }, { data: hols }] = await Promise.all([
+      const [{ data: co }, { data: emps }, { data: former }, { data: hols }, { data: prs }] = await Promise.all([
         supabase.from('companies').select('sixth_week,reference_week_date,team_validated_at').eq('id', companyId).single(),
         supabase.from('employees').select('*').eq('company_id', companyId).eq('active', true).order('sort_order'),
         supabase.from('employees').select('*').eq('company_id', companyId).eq('active', false).order('exit_date', { ascending: false }),
         supabase.from('public_holidays').select('*').eq('company_id', companyId).eq('year', CURRENT_YEAR).order('date'),
+        supabase.from('practitioners').select('*').eq('company_id', companyId).eq('active', true).order('sort_order'),
       ])
       if (co) {
         setSixthWeek((co).sixth_week)
@@ -126,6 +132,7 @@ export default function AdminPage() {
       }
       if (emps) setEmployees(emps)
       if (former) setFormerEmployees(former)
+      if (prs) setPractitioners(prs)
       if (hols && hols.length > 0) setHolidays(hols)
       else {
         const rows = FRENCH_HOLIDAYS_2026.map(h => ({ ...h, company_id: companyId, year: CURRENT_YEAR }))
@@ -224,6 +231,89 @@ export default function AdminPage() {
     clearTimeout(timers.current[id])
     const { error } = await supabase.from('employees').update(patch).eq('id', id)
     if (error) console.error('Erreur sauvegarde employé:', error)
+  }
+
+  async function addPractitioner() {
+    const usedColors = new Set(practitioners.map(p => p.color))
+    const autoColor = PRACTITIONER_COLORS.find(c => !usedColors.has(c)) ?? PRACTITIONER_COLORS[practitioners.length % PRACTITIONER_COLORS.length]
+    const { data } = await supabase.from('practitioners').insert({
+      company_id: companyId, name: '', initials: '', color: autoColor, weekly_days: [1, 2, 3, 4, 5], sort_order: practitioners.length,
+    }).select().single()
+    if (data) setPractitioners(p => [...p, data])
+  }
+
+  async function removePractitioner(id: string) {
+    await supabase.from('practitioners').delete().eq('id', id)
+    setPractitioners(p => p.filter(pr => pr.id !== id))
+    setConfirmDeletePr(null)
+  }
+
+  function savePractitionerDebounced(id: string, patch: Partial<Practitioner>) {
+    setPractitioners(p => p.map(pr => pr.id === id ? { ...pr, ...patch } : pr))
+    clearTimeout(ptimers.current[id])
+    ptimers.current[id] = setTimeout(async () => {
+      await supabase.from('practitioners').update(patch).eq('id', id)
+    }, 600)
+  }
+
+  async function savePractitionerNow(id: string, patch: Partial<Practitioner>) {
+    setPractitioners(p => p.map(pr => pr.id === id ? { ...pr, ...patch } : pr))
+    clearTimeout(ptimers.current[id])
+    await supabase.from('practitioners').update(patch).eq('id', id)
+  }
+
+  function togglePractitionerDay(pr: Practitioner, day: number) {
+    const days = pr.weekly_days.includes(day) ? pr.weekly_days.filter(d => d !== day) : [...pr.weekly_days, day].sort()
+    savePractitionerNow(pr.id, { weekly_days: days })
+  }
+
+  // Genere la presence des praticiens sur l'agenda, d'aujourd'hui au 31
+  // decembre de l'annee en cours, depuis leur modele hebdomadaire.
+  // 'all' ecrase tout (y compris les ajustements manuels faits dans
+  // l'agenda) ; 'missing' ne touche qu'aux dates jamais renseignees.
+  async function regeneratePresence(mode: 'all' | 'missing') {
+    if (practitioners.length === 0) return
+    setRegenerating(mode)
+    const today = new Date()
+    const year = today.getFullYear()
+    // Depuis le lundi de la semaine en cours (pas "aujourd'hui" strictement)
+    // pour que toute la semaine affichee sur le Planning soit couverte,
+    // meme ses jours deja passes - sinon lundi-mercredi d'une semaine en
+    // cours restent vides et semblent ne pas correspondre au modele
+    // (retour utilisateur du 26/11).
+    const weekMonday = getMondayOf(today)
+    const from = toDateStr(weekMonday)
+    const to = `${year}-12-31`
+
+    const dates: { date: string; dow: number }[] = []
+    const cur = new Date(weekMonday)
+    const end = new Date(year, 11, 31)
+    while (cur <= end) {
+      const dow = cur.getDay()
+      if (dow >= 1 && dow <= 6) dates.push({ date: toDateStr(cur), dow })
+      cur.setDate(cur.getDate() + 1)
+    }
+
+    if (mode === 'all') {
+      await supabase.from('practitioner_presence').delete()
+        .eq('company_id', companyId).gte('date', from).lte('date', to)
+      const rows = practitioners.flatMap(pr =>
+        dates.filter(d => pr.weekly_days.includes(d.dow))
+          .map(d => ({ company_id: companyId, practitioner_id: pr.id, date: d.date, present: true }))
+      )
+      if (rows.length > 0) await supabase.from('practitioner_presence').insert(rows)
+    } else {
+      const { data: existing } = await supabase.from('practitioner_presence')
+        .select('practitioner_id,date')
+        .eq('company_id', companyId).gte('date', from).lte('date', to)
+      const existingSet = new Set((existing ?? []).map(r => `${r.practitioner_id}|${r.date}`))
+      const rows = practitioners.flatMap(pr =>
+        dates.filter(d => pr.weekly_days.includes(d.dow) && !existingSet.has(`${pr.id}|${d.date}`))
+          .map(d => ({ company_id: companyId, practitioner_id: pr.id, date: d.date, present: true }))
+      )
+      if (rows.length > 0) await supabase.from('practitioner_presence').insert(rows)
+    }
+    setRegenerating(null)
   }
 
   if (!loaded) return (
@@ -449,6 +539,101 @@ export default function AdminPage() {
               })()}
             </div>
           </div>
+
+          {/* Praticiens */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between">
+              <SectionTitle>Praticiens</SectionTitle>
+              <span className="text-xs bg-indigo-100 text-indigo-600 font-semibold px-2.5 py-1 rounded-full">
+                {practitioners.length} {practitioners.length > 1 ? 'praticiens' : 'praticien'}
+              </span>
+            </div>
+            <div className="px-6 py-5">
+              <div className="flex flex-col gap-3">
+                {practitioners.map(pr => (
+                  <div key={pr.id} className="border border-slate-100 rounded-2xl p-5 hover:border-indigo-100 hover:bg-indigo-50/20 transition-all group">
+                    <div className="flex items-center justify-between mb-3">
+                      <div className="flex items-center gap-3 flex-1">
+                        <div className="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center text-white text-xs font-bold" style={{ background: pr.color }}>
+                          {practitionerInitials(pr)}
+                        </div>
+                        <input
+                          type="text"
+                          value={pr.name}
+                          onChange={e => savePractitionerDebounced(pr.id, { name: e.target.value })}
+                          placeholder="Nom du praticien"
+                          className="text-sm font-semibold text-slate-700 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-indigo-300 focus:outline-none px-1 py-0.5 flex-1 transition-colors" />
+                        <input
+                          type="text"
+                          value={pr.initials}
+                          onChange={e => savePractitionerDebounced(pr.id, { initials: e.target.value.slice(0, 3) })}
+                          placeholder={pr.name.trim().slice(0, 2).toUpperCase() || 'In.'}
+                          maxLength={3}
+                          title="Initiales affichées dans les carrés de l'agenda"
+                          className="w-14 text-sm font-semibold text-center text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-1 py-1 focus:outline-none focus:ring-2 focus:ring-indigo-200 focus:border-indigo-300 transition-colors" />
+                      </div>
+                      {confirmDeletePr === pr.id ? (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs text-red-500">Supprimer ?</span>
+                          <button onClick={() => removePractitioner(pr.id)} className="text-xs font-semibold text-red-600 hover:underline">Oui</button>
+                          <button onClick={() => setConfirmDeletePr(null)} className="text-xs text-slate-400 hover:underline">Non</button>
+                        </div>
+                      ) : (
+                        <button onClick={() => setConfirmDeletePr(pr.id)}
+                          className="opacity-0 group-hover:opacity-100 text-slate-300 hover:text-red-400 text-lg leading-none transition-all shrink-0">×</button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 mb-3 flex-wrap">
+                      {PRACTITIONER_COLORS.map(c => (
+                        <button key={c} onClick={() => savePractitionerNow(pr.id, { color: c })}
+                          className="w-6 h-6 rounded-full transition-transform hover:scale-110"
+                          style={{ background: c, boxShadow: pr.color === c ? '0 0 0 2px white, 0 0 0 4px #1e293b' : 'none' }} />
+                      ))}
+                    </div>
+                    <div className="flex gap-1.5 flex-wrap">
+                      {PRACTITIONER_DAYS.map(d => {
+                        const dayActive = pr.weekly_days.includes(d.n)
+                        return (
+                          <button key={d.n} onClick={() => togglePractitionerDay(pr, d.n)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                              dayActive ? 'border-transparent text-white' : 'border-slate-200 text-slate-500 hover:border-slate-300'
+                            }`}
+                            style={dayActive ? { background: pr.color } : undefined}>
+                            {d.l.slice(0, 3)}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <button onClick={addPractitioner}
+                className="mt-3 w-full py-2.5 text-sm font-medium text-indigo-600 border border-dashed border-indigo-200 rounded-xl hover:bg-indigo-50 transition-colors">
+                + Ajouter un praticien
+              </button>
+
+              {practitioners.length > 0 && (
+                <div className="mt-5 pt-5 border-t border-slate-100">
+                  <p className="text-xs text-slate-400 mb-3">
+                    Applique le planning hebdomadaire ci-dessus sur l'agenda, du lundi de cette semaine ({getMondayOf(new Date()).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}) au 31 décembre {CURRENT_YEAR}.
+                  </p>
+                  <div className="flex gap-2 flex-wrap">
+                    <button onClick={() => regeneratePresence('missing')} disabled={regenerating !== null}
+                      title="Ne touche qu'aux jours jamais renseignés, laisse intacts les ajustements déjà faits dans l'agenda"
+                      className="px-4 py-2 text-xs font-semibold text-slate-600 border border-slate-200 rounded-xl hover:bg-slate-50 disabled:opacity-40 transition-colors">
+                      {regenerating === 'missing' ? 'Mise à jour…' : 'Compléter les jours manquants'}
+                    </button>
+                    <button onClick={() => regeneratePresence('all')} disabled={regenerating !== null}
+                      title="Réécrit toute la période depuis le modèle hebdomadaire, y compris les ajustements faits dans l'agenda"
+                      className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 disabled:opacity-40 transition-colors">
+                      {regenerating === 'all' ? 'Mise à jour…' : 'Régénérer tout'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* Jours fériés */}
           <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/60 flex items-center justify-between">
