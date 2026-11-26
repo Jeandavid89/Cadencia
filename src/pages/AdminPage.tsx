@@ -30,6 +30,15 @@ interface Employee {
   entry_date: string; exit_date: string | null; sort_order: number; color_index: number | null
 }
 
+// Nombre de semaines calendaires (lundi-dimanche) couvertes par la periode
+// choisie pour la generation de presence des praticiens - purement indicatif.
+function weeksSpanned(fromStr: string, toStr: string): number {
+  const fromMon = getMondayOf(new Date(fromStr + 'T00:00:00'))
+  const toMon = getMondayOf(new Date(toStr + 'T00:00:00'))
+  const diffDays = Math.round((toMon.getTime() - fromMon.getTime()) / 86400000)
+  return Math.max(1, Math.floor(diffDays / 7) + 1)
+}
+
 function leaveMinutes(emp: Employee) {
   const effective = emp.contract_minutes_per_week - emp.formation_minutes_per_week
   return effective * emp.leave_weeks_per_year
@@ -111,6 +120,8 @@ export default function AdminPage() {
   const [practitioners, setPractitioners] = useState<Practitioner[]>([])
   const [confirmDeletePr, setConfirmDeletePr] = useState<string | null>(null)
   const [regenerating, setRegenerating] = useState<'all' | 'missing' | null>(null)
+  const [prFrom, setPrFrom] = useState(() => toDateStr(getMondayOf(new Date())))
+  const [prTo, setPrTo] = useState(() => `${CURRENT_YEAR}-12-31`)
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
   const ptimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
 
@@ -273,21 +284,14 @@ export default function AdminPage() {
   // l'agenda) ; 'missing' ne touche qu'aux dates jamais renseignees.
   async function regeneratePresence(mode: 'all' | 'missing') {
     if (practitioners.length === 0) return
+    if (prTo < prFrom) { alert('La date de fin doit être après la date de début.'); return }
     setRegenerating(mode)
-    const today = new Date()
-    const year = today.getFullYear()
-    // Depuis le lundi de la semaine en cours (pas "aujourd'hui" strictement)
-    // pour que toute la semaine affichee sur le Planning soit couverte,
-    // meme ses jours deja passes - sinon lundi-mercredi d'une semaine en
-    // cours restent vides et semblent ne pas correspondre au modele
-    // (retour utilisateur du 26/11).
-    const weekMonday = getMondayOf(today)
-    const from = toDateStr(weekMonday)
-    const to = `${year}-12-31`
+    const from = prFrom
+    const to = prTo
 
     const dates: { date: string; dow: number }[] = []
-    const cur = new Date(weekMonday)
-    const end = new Date(year, 11, 31)
+    const cur = new Date(prFrom + 'T00:00:00')
+    const end = new Date(prTo + 'T00:00:00')
     while (cur <= end) {
       const dow = cur.getDay()
       if (dow >= 1 && dow <= 6) dates.push({ date: toDateStr(cur), dow })
@@ -615,18 +619,33 @@ export default function AdminPage() {
               {practitioners.length > 0 && (
                 <div className="mt-5 pt-5 border-t border-slate-100">
                   <p className="text-xs text-slate-400 mb-3">
-                    Applique le planning hebdomadaire ci-dessus sur l'agenda, du lundi de cette semaine ({getMondayOf(new Date()).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}) au 31 décembre {CURRENT_YEAR}.
+                    Applique le planning hebdomadaire ci-dessus sur l'agenda, sur la période choisie.
                   </p>
+                  <div className="flex items-end gap-3 flex-wrap mb-3">
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-400 uppercase tracking-wide">Début</label>
+                      <input type="date" value={prFrom} onChange={e => setPrFrom(e.target.value)}
+                        className="block mt-1 border border-slate-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-200 bg-white" />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-medium text-slate-400 uppercase tracking-wide">Jusqu'au</label>
+                      <input type="date" value={prTo} min={prFrom} onChange={e => setPrTo(e.target.value)}
+                        className="block mt-1 border border-slate-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-200 bg-white" />
+                    </div>
+                    <span className="px-3 py-2 text-xs font-semibold text-slate-500 bg-slate-100 rounded-lg">
+                      {weeksSpanned(prFrom, prTo)} semaine{weeksSpanned(prFrom, prTo) > 1 ? 's' : ''}
+                    </span>
+                  </div>
                   <div className="flex gap-2 flex-wrap">
                     <button onClick={() => regeneratePresence('missing')} disabled={regenerating !== null}
                       title="Ne touche qu'aux jours jamais renseignés, laisse intacts les ajustements déjà faits dans l'agenda"
                       className="px-4 py-2 text-xs font-semibold text-slate-600 border border-slate-200 rounded-xl hover:bg-slate-50 disabled:opacity-40 transition-colors">
-                      {regenerating === 'missing' ? 'Mise à jour…' : 'Compléter les jours manquants'}
+                      {regenerating === 'missing' ? 'Génération…' : 'Compléter les jours manquants'}
                     </button>
                     <button onClick={() => regeneratePresence('all')} disabled={regenerating !== null}
                       title="Réécrit toute la période depuis le modèle hebdomadaire, y compris les ajustements faits dans l'agenda"
                       className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 disabled:opacity-40 transition-colors">
-                      {regenerating === 'all' ? 'Mise à jour…' : 'Régénérer tout'}
+                      {regenerating === 'all' ? 'Génération…' : 'Régénérer tout →'}
                     </button>
                   </div>
                 </div>
